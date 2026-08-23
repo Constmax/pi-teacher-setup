@@ -1,0 +1,341 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { StringEnum } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
+
+/**
+ * Safe, session-persistent Markdown transcript logger.
+ *
+ * start(path) creates a note or appends a new session section without deleting
+ * existing content. The active path is persisted in the pi session so a reload
+ * can restore it.
+ *
+ * What lands in the note is the structured artifact, not the conversation:
+ * quiz records (rendered from the tool's `details`) and whatever the tutor
+ * appends deliberately. Assistant prose is NOT captured — measured on a real
+ * session it was 11.7 KB against 6.6 KB of structured records, and every
+ * passage of it already existed in the chat.
+ */
+
+const STATE_TYPE = "ai-tutor-mdlog-state";
+
+// Every session log lives here, vault-relative. Change this one line to move
+// them. Notes were previously scattered — the model invented "Sessions/" one
+// session and "Lernen/Sessions/" the next — so the folder is not the model's
+// choice to make: only the file name is.
+const LOG_ROOT = "Lernen";
+
+interface LogState {
+	path: string | null;
+	title?: string | null;
+}
+
+interface QuizDetails {
+	passed?: boolean;
+	question?: string;
+	learnerAnswer?: string;
+	correctAnswer?: string;
+	explanation?: string;
+	feedback?: string;
+	concept?: string;
+}
+
+let target: string | null = null;
+let title: string | null = null;
+
+const MdLogParams = Type.Object({
+	action: StringEnum(["start", "stop", "status", "append"] as const),
+	path: Type.Optional(
+		Type.String({
+			description:
+				"File name for the session note, e.g. \"vectors-ch1.md\" (start mode). The folder is fixed — any directory part is ignored.",
+		}),
+	),
+	content: Type.Optional(
+		Type.String({ description: "Markdown text to append (append mode)." }),
+	),
+	title: Type.Optional(
+		Type.String({
+			description:
+				"Topic heading for the note, e.g. \"Span and basis vectors\" (start mode). Defaults to a generic heading.",
+		}),
+	),
+});
+
+// Mermaid renders nothing without a diagram-type declaration, and Obsidian
+// gives no useful error when it is missing — the block just silently fails.
+const MERMAID_TYPES =
+	/^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram(-v2)?|erDiagram|journey|gantt|pie|mindmap|timeline|quadrantChart|requirementDiagram|gitGraph|C4Context|sankey-beta|xychart-beta|block-beta)\b/;
+
+const MERMAID_TEMPLATE = [
+	"```mermaid",
+	"flowchart TD",
+	'  A["label"] --> B["label"]',
+	"```",
+].join("\n");
+
+/**
+ * Check every ```mermaid fence in `text`. Leading indentation on the
+ * declaration line is normalised silently (harmless); a missing declaration is
+ * an error the caller has to fix, because guessing the diagram type would just
+ * hide the mistake from the model that keeps making it.
+ */
+function checkMermaid(text: string): { content: string; error?: string } {
+	const fence = /^([ \t]*)```[ \t]*mermaid[ \t]*\n([\s\S]*?)^\1?```[ \t]*$/gm;
+	let error: string | undefined;
+
+	const content = text.replace(fence, (whole, indent: string, body: string) => {
+		const lines = body.split("\n");
+		const first = lines.findIndex((line) => line.trim() !== "");
+		if (first === -1) {
+			error ??= "A ```mermaid block is empty.";
+			return whole;
+		}
+
+		const declaration = lines[first].trim();
+		if (!MERMAID_TYPES.test(declaration)) {
+			error ??=
+				`A \`\`\`mermaid block starts with "${declaration.slice(0, 40)}" — that is not a diagram type, ` +
+				`so Obsidian renders nothing. The first line inside the fence must declare the type. Use:\n\n${MERMAID_TEMPLATE}\n\n` +
+				"Quote every node label, and keep labels ASCII.";
+			return whole;
+		}
+
+		// Strip indentation from the declaration line only; the body keeps its shape.
+		lines[first] = declaration;
+		return `${indent}\`\`\`mermaid\n${lines.join("\n")}${indent}\`\`\``;
+	});
+
+	return { content, error };
+}
+
+/**
+ * Only the file name is honoured; any directory part is discarded and the note
+ * lands in LOG_ROOT. Taking the basename also makes escaping the folder
+ * impossible by construction — "../../elsewhere.md" resolves to "elsewhere.md"
+ * inside LOG_ROOT — so no traversal check is needed.
+ */
+function resolveNotePath(rawPath: string, cwd: string): string {
+	const name = path.basename(rawPath.trim());
+	if (!name || name === "." || name === "..") {
+		throw new Error("The log path must include a file name.");
+	}
+	if (path.extname(name).toLowerCase() !== ".md") {
+		throw new Error("The log path must have a .md extension.");
+	}
+	return path.join(cwd, LOG_ROOT, name);
+}
+
+function sessionMetadata(): string {
+	// Local time: the note is read by a human in this timezone, not in UTC.
+	return `_Linked ${new Date().toLocaleString("sv-SE")}_\n\n`;
+}
+
+function noteHeading(): string {
+	return `# ${title?.trim() || "Learning Session"}\n\n${sessionMetadata()}`;
+}
+
+function beginOrAppendSession(filePath: string): void {
+	fs.mkdirSync(path.dirname(filePath), { recursive: true });
+
+	if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
+		fs.writeFileSync(filePath, noteHeading(), "utf8");
+		return;
+	}
+
+	// Never overwrite an existing note. Add a clearly separated session instead.
+	fs.appendFileSync(
+		filePath,
+		`\n---\n\n## ${title?.trim() || "New learning session"}\n\n${sessionMetadata()}`,
+		"utf8",
+	);
+}
+
+/**
+ * Append, but never to a file that vanished underneath us. If the note was
+ * deleted or renamed in Obsidian mid-session, silently appending would rebuild
+ * a headerless orphan; recreate the header instead.
+ */
+function appendToNote(filePath: string, text: string): void {
+	if (!fs.existsSync(filePath)) {
+		fs.mkdirSync(path.dirname(filePath), { recursive: true });
+		fs.writeFileSync(filePath, noteHeading(), "utf8");
+	}
+	fs.appendFileSync(filePath, text, "utf8");
+}
+
+function restoreTarget(ctx: ExtensionContext): void {
+	target = null;
+	title = null;
+
+	for (const entry of ctx.sessionManager.getBranch()) {
+		if (entry.type !== "custom" || entry.customType !== STATE_TYPE) continue;
+		const state = entry.data as LogState | undefined;
+		if (state && (state.path === null || typeof state.path === "string")) {
+			target = state.path;
+			title = state.title ?? null;
+		}
+	}
+}
+
+/**
+ * The note record: question, his answer, verdict, correction — once each, in
+ * that order. Built from `details` rather than the visible result, because the
+ * visible result is deliberately terse and the note is not.
+ */
+function renderQuizRecord(details: QuizDetails | undefined): string | null {
+	if (!details?.question?.trim() || !details.learnerAnswer?.trim()) return null;
+
+	const verdict = details.passed ? "PASS" : "REVIEW";
+	const parts = [`\n**Q:** ${details.question.trim()}`];
+	parts.push(`> ${details.learnerAnswer.trim().replace(/\n/g, "\n> ")}`);
+
+	let line = `**${verdict}**`;
+	if (details.concept?.trim()) line += ` — _${details.concept.trim()}_`;
+	parts.push(line);
+
+	if (!details.passed) {
+		if (details.correctAnswer?.trim()) parts.push(`Correct: ${details.correctAnswer.trim()}`);
+		if (details.explanation?.trim()) parts.push(details.explanation.trim());
+	}
+
+	// Note-only: the visible tool result never carries this.
+	if (details.feedback?.trim()) parts.push(details.feedback.trim());
+
+	return `${parts.join("\n\n")}\n`;
+}
+
+export default function (pi: ExtensionAPI) {
+	const persistTarget = (next: string | null, nextTitle: string | null = null): void => {
+		target = next;
+		title = nextTitle;
+		try {
+			pi.appendEntry<LogState>(STATE_TYPE, { path: next, title: nextTitle });
+		} catch {
+			// Persisting state is best-effort; never take the session down for it.
+		}
+	};
+
+	pi.on("session_start", async (_event, ctx) => restoreTarget(ctx));
+	pi.on("session_tree", async (_event, ctx) => restoreTarget(ctx));
+
+	pi.registerTool({
+		name: "mdlog",
+		label: "Session Log",
+		description:
+			"Manage the Markdown transcript for a learning session. start(path, title) creates or appends safely — pass a file name only; every note is created in the `Lernen` folder and any directory you pass is ignored, and `title` becomes the note heading. status() reports the active note, stop() unlinks it, and append(content) adds Markdown. Chat prose is not logged — append what should persist. Mermaid blocks are validated: the first line inside the fence must declare a diagram type (`flowchart TD`).",
+		parameters: MdLogParams,
+
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			try {
+				if (params.action === "status") {
+					return {
+						content: [
+							{
+								type: "text",
+								text: target ? `Active log: ${target}` : "No active session log.",
+							},
+						],
+						details: { path: target },
+					};
+				}
+
+				if (params.action === "start") {
+					if (!params.path) throw new Error("mdlog start requires a path.");
+					const absolute = resolveNotePath(params.path, ctx.cwd);
+
+					// Starting the note that is already active must not stamp a second
+					// "New learning session" separator into it.
+					if (target === absolute && fs.existsSync(absolute)) {
+						return {
+							content: [{ type: "text", text: `Already logging to ${absolute}.` }],
+							details: { path: absolute, alreadyActive: true },
+						};
+					}
+
+					// noteHeading() reads the module-level title, so set it first.
+					title = params.title?.trim() || null;
+					beginOrAppendSession(absolute);
+					persistTarget(absolute, title);
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Linked session log to ${absolute}. Existing content was preserved.`,
+							},
+						],
+						details: { path: absolute },
+					};
+				}
+
+				if (params.action === "stop") {
+					if (!target) {
+						return {
+							content: [{ type: "text", text: "No active session log." }],
+							details: { path: null },
+						};
+					}
+					persistTarget(null);
+					return {
+						content: [{ type: "text", text: "Stopped session logging." }],
+						details: { path: null },
+					};
+				}
+
+				if (!target) throw new Error("No active log. Call mdlog start(path) first.");
+				if (!params.content) throw new Error("mdlog append requires content.");
+
+				// Reject rather than repair: a diagram that silently fails to render is
+				// exactly the bug this guard exists for, and the model needs to see it.
+				const { content, error } = checkMermaid(params.content);
+				if (error) throw new Error(`${error}\n\nNothing was written. Fix the block and retry.`);
+
+				// Leading blank line so an appended heading never collides with the
+				// line above it; quiz records separate themselves the same way.
+				appendToNote(target, `\n${content.trim()}\n`);
+				return { content: [{ type: "text", text: "Appended." }], details: { path: target } };
+			} catch (error) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: `mdlog error: ${error instanceof Error ? error.message : String(error)}`,
+						},
+					],
+					details: { path: target, error: true },
+					isError: true,
+				};
+			}
+		},
+	});
+
+	// Quiz records only. Assistant prose stays in the chat; user messages reach
+	// the note through the quiz record, where they sit under their question.
+	pi.on("message_end", async (event, ctx) => {
+		if (!target) return;
+
+		const message = event.message as {
+			role?: string;
+			toolName?: string;
+			details?: QuizDetails;
+		};
+		if (message.role !== "toolResult" || message.toolName !== "quiz") return;
+
+		const block = renderQuizRecord(message.details);
+		if (!block) return;
+
+		const note = target;
+		try {
+			appendToNote(note, block);
+		} catch (error) {
+			// A deleted/unwritable note must not break the pi session — but silently
+			// dropping the rest of the transcript is worse than saying so.
+			persistTarget(null);
+			const reason = error instanceof Error ? error.message : String(error);
+			if (ctx.hasUI) {
+				ctx.ui.notify(`Session logging stopped: ${note} is not writable (${reason}).`, "warning");
+			}
+		}
+	});
+}
