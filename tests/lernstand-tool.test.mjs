@@ -1,5 +1,5 @@
 /**
- * End-to-end check for extensions/lernstand.ts — WITHOUT launching an
+ * End-to-end check for extensions/lernstand/index.ts — WITHOUT launching an
  * interactive pi session:
  *
  *   1. Load the extension through the SAME loader pi uses (jiti + typebox
@@ -117,8 +117,8 @@ async function runTool(params, ctx = makeCtx()) {
 
 // --- load the real extension through pi's own loader ------------------------
 
-console.log("Lade .pi/extensions/lernstand.ts über pis jiti-Loader …");
-const extension = await jiti.import(path.join(VAULT, ".pi/extensions/lernstand.ts"), { default: true });
+console.log("Lade .../extensions/lernstand/index.ts über pis jiti-Loader …");
+const extension = await jiti.import(path.join(VAULT, ".pi/extensions/lernstand/index.ts"), { default: true });
 assert.equal(typeof extension, "function", "Extension exportiert keine Default-Fabrik");
 
 // Sibling extensions must still parse/load after the shaky edits.

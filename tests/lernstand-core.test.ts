@@ -16,7 +16,7 @@ import {
 	parseCatalogIds,
 	recordIdentity,
 	SLOT_ID_REGEX,
-} from "../extensions/lernstand-core.ts";
+} from "../extensions/lernstand/core.ts";
 
 let checks = 0;
 function check(name: string, fn: () => void): void {

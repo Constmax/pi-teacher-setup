@@ -15,7 +15,7 @@ import {
 	SLOT_ID_REGEX,
 	type QuizRecord,
 	type VerdictCounts,
-} from "./lernstand-core.ts";
+} from "./core.ts";
 
 /**
  * Lernstand booking — the vault-side end of the teach skill (Paket E).
