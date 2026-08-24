@@ -35,6 +35,7 @@ interface LogState {
 
 interface QuizDetails {
 	passed?: boolean;
+	shaky?: boolean;
 	question?: string;
 	learnerAnswer?: string;
 	correctAnswer?: string;
@@ -189,7 +190,7 @@ function restoreTarget(ctx: ExtensionContext): void {
 function renderQuizRecord(details: QuizDetails | undefined): string | null {
 	if (!details?.question?.trim() || !details.learnerAnswer?.trim()) return null;
 
-	const verdict = details.passed ? "PASS" : "REVIEW";
+	const verdict = details.passed ? (details.shaky ? "PASS — shaky" : "PASS") : "REVIEW";
 	const parts = [`\n**Q:** ${details.question.trim()}`];
 	parts.push(`> ${details.learnerAnswer.trim().replace(/\n/g, "\n> ")}`);
 

@@ -27,6 +27,12 @@ const QuizParams = Type.Object({
 		description:
 			"Tutor's semantic judgement. True ONLY if his reasoning shows he understands the tested point. A correct choice with absent, lucky, or hand-wavy reasoning is not a pass — it marks the ceiling, not the floor.",
 	}),
+	shaky: Type.Optional(
+		Type.Boolean({
+			description:
+				"The answer was right but the reasoning was weak, lucky, or hand-wavy. Confirm the gap once in chat, then record passed: true with shaky: true — that grades the attempt as shaky for the session's deterministic booking verdict instead of conflating it with a fail. Omit for a clean pass.",
+		}),
+	),
 	question: Type.String({
 		description:
 			"The question exactly as you asked it. Required: the session note is built from this record, so a missing question leaves an answer attached to nothing.",
@@ -73,7 +79,7 @@ export default function (pi: ExtensionAPI) {
 			"",
 			"Use quiz for every gradable question (a question with a definite right answer), in probing and in teaching alike. Never use ask_user_question for those; reserve it for genuine no-right-answer forks.",
 			"",
-			"Grading: the reasoning is the grade, not the answer. A right answer with weak reasoning is shaky — record it as passed: false and confirm once before moving on.",
+			"Grading: the reasoning is the grade, not the answer. Three states: clean pass (sound reasoning) · right answer with weak or lucky reasoning = shaky — confirm once before building on it, then record passed: true, shaky: true · wrong or missing understanding = passed: false.",
 			"",
 			"What he sees is deliberately minimal. A pass renders as one line and nothing else — do not add praise or a restatement of why he was right, in this tool or in your next message. A fail renders as the verdict plus your correction, once; do not say the correction again afterwards in prose.",
 			"",
