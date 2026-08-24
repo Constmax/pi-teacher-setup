@@ -24,7 +24,9 @@ const STATE_TYPE = "ai-tutor-mdlog-state";
 // them. Notes were previously scattered — the model invented "Sessions/" one
 // session and "Lernen/Sessions/" the next — so the folder is not the model's
 // choice to make: only the file name is.
-const LOG_ROOT = "Lernen";
+// Vault-Anpassung (A66): nicht Lernen/ neben dem Projekt (A35), sondern das
+// beschlossene Sitzungsverzeichnis im Vault.
+const LOG_ROOT = "daily/_planung/lehrer-sessions";
 
 interface LogState {
 	path: string | null;
