@@ -17,13 +17,13 @@ A one-to-one AI tutor setup for [pi](https://github.com/badlogic/pi-mono) (pi co
 ## Setup
 
 1. Copy this folder as `.pi/` into your working directory (project-local) or adapt paths for `~/.pi/`.
-2. `learner/profile.example.md` is an unused template — nothing reads `profile.md` at runtime. In the JuraExamenVault setup the learner profile is deliberately **not** adopted: computed state comes from `lernstand.py kontext`, qualitative observations live in `daily/_planung/lehrer-notizen/<thema_id>.md` (A65).
+2. `learner/profile.example.md` is an unused template — nothing reads `profile.md` at runtime. In the JuraExamenVault setup the learner profile is deliberately **not** adopted: computed state comes from `lernstand.py kontext`, qualitative observations live in `Mein Ordner/daily/_planung/lehrer-notizen/<thema_id>.md` (A65).
 3. Start a session with `/skill:teach <topic>`.
 4. At session close, book the outcome per touched catalog theme with the `lernstand` tool — it derives the verdict deterministically from the session's quiz records and calls `lernstand.py add --methode lehrer-einheit`. Free topics (not in the catalog) are refused transparently.
 
 ## Notes
 
-- Session notes are written to whatever `LOG_ROOT` is set to in `extensions/md-log.ts`. In the JuraExamenVault install that is `daily/_planung/lehrer-sessions` (A66); change the one constant to move them.
+- Session notes are written to whatever `LOG_ROOT` is set to in `extensions/md-log.ts`. In the JuraExamenVault install that is `Mein Ordner/Sessions`; change the one constant to move them.
 - The booking verdict follows the vault's A56 partition over first attempts only (A59): any fail → again · >half shaky → hard · some shaky → good · all clean → easy, never easy below two questions. `quiz` records a third state (`shaky`) so weak-but-right answers are not conflated with fails.
 - Tests (no interactive pi session needed):
 

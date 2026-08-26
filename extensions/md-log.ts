@@ -1,7 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	getMarkdownTheme,
+	type ExtensionAPI,
+	type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
+import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 /**
@@ -25,8 +30,8 @@ const STATE_TYPE = "ai-tutor-mdlog-state";
 // session and "Lernen/Sessions/" the next — so the folder is not the model's
 // choice to make: only the file name is.
 // Vault-Anpassung (A66): nicht Lernen/ neben dem Projekt (A35), sondern das
-// beschlossene Sitzungsverzeichnis im Vault.
-const LOG_ROOT = "daily/_planung/lehrer-sessions";
+// beschlossene Sitzungsverzeichnis im Vault (2026-08-24 auf Wunsch geändert).
+const LOG_ROOT = "Mein Ordner/Sessions";
 
 interface LogState {
 	path: string | null;
@@ -44,6 +49,12 @@ interface QuizDetails {
 	concept?: string;
 }
 
+interface MdLogDetails {
+	path: string | null;
+	alreadyActive?: boolean;
+	error?: boolean;
+}
+
 let target: string | null = null;
 let title: string | null = null;
 
@@ -56,7 +67,10 @@ const MdLogParams = Type.Object({
 		}),
 	),
 	content: Type.Optional(
-		Type.String({ description: "Markdown text to append (append mode)." }),
+		Type.String({
+			description:
+				"Markdown source to append (append mode). Headings, paragraphs, emphasis, lists, tables, blockquotes, links, LaTeX, and fenced code are preserved.",
+		}),
 	),
 	title: Type.Optional(
 		Type.String({
@@ -111,6 +125,18 @@ function checkMermaid(text: string): { content: string; error?: string } {
 	});
 
 	return { content, error };
+}
+
+/**
+ * Normalize transport-level line endings and remove only surrounding blank
+ * lines. Do not use String.trim(): leading indentation and trailing spaces on
+ * content lines are meaningful Markdown (indented code and hard line breaks).
+ */
+function normalizeMarkdown(text: string): string {
+	const lines = text.replace(/\r\n?/g, "\n").split("\n");
+	while (lines.length > 0 && lines[0].trim() === "") lines.shift();
+	while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+	return lines.join("\n");
 }
 
 /**
@@ -227,7 +253,10 @@ export default function (pi: ExtensionAPI) {
 		name: "mdlog",
 		label: "Session Log",
 		description:
-			"Manage the Markdown transcript for a learning session. start(path, title) creates or appends safely — pass a file name only; every note is created in the `Lernen` folder and any directory you pass is ignored, and `title` becomes the note heading. status() reports the active note, stop() unlinks it, and append(content) adds Markdown. Chat prose is not logged — append what should persist. Mermaid blocks are validated: the first line inside the fence must declare a diagram type (`flowchart TD`).",
+			"Manage the Markdown transcript for a learning session. start(path, title) creates or appends safely — pass a file name only; every note is created in the `Mein Ordner/Sessions` folder and any directory you pass is ignored, and `title` becomes the note heading. status() reports the active note, stop() unlinks it, and append(content) preserves structured Markdown in the note and renders the same formatting in pi. Chat prose is not logged — append what should persist. Mermaid blocks are validated: the first line inside the fence must declare a diagram type (`flowchart TD`).",
+		promptGuidelines: [
+			"When using mdlog append, preserve the source structure as Markdown: keep headings, blank lines, lists, tables, blockquotes, links, math, and fenced code instead of flattening them into a prose blob.",
+		],
 		parameters: MdLogParams,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -287,16 +316,20 @@ export default function (pi: ExtensionAPI) {
 				}
 
 				if (!target) throw new Error("No active log. Call mdlog start(path) first.");
-				if (!params.content) throw new Error("mdlog append requires content.");
+				if (params.content === undefined) throw new Error("mdlog append requires content.");
+
+				const markdown = normalizeMarkdown(params.content);
+				if (!markdown) throw new Error("mdlog append requires non-empty Markdown.");
 
 				// Reject rather than repair: a diagram that silently fails to render is
 				// exactly the bug this guard exists for, and the model needs to see it.
-				const { content, error } = checkMermaid(params.content);
+				const { content, error } = checkMermaid(markdown);
 				if (error) throw new Error(`${error}\n\nNothing was written. Fix the block and retry.`);
 
 				// Leading blank line so an appended heading never collides with the
-				// line above it; quiz records separate themselves the same way.
-				appendToNote(target, `\n${content.trim()}\n`);
+				// line above it; quiz records separate themselves the same way. The
+				// Markdown itself is otherwise byte-preserved after newline normalization.
+				appendToNote(target, `\n${content}\n`);
 				return { content: [{ type: "text", text: "Appended." }], details: { path: target } };
 			} catch (error) {
 				return {
@@ -309,6 +342,85 @@ export default function (pi: ExtensionAPI) {
 					details: { path: target, error: true },
 					isError: true,
 				};
+			}
+		},
+
+		renderCall(args, theme, context) {
+			const action = args.action ?? "…";
+			const header =
+				theme.fg("toolTitle", theme.bold("mdlog ")) + theme.fg("accent", action);
+
+			if (action === "append") {
+				const container = new Container();
+				container.addChild(new Text(header, 0, 0));
+
+				const markdown =
+					typeof args.content === "string" ? normalizeMarkdown(args.content) : "";
+				if (markdown) {
+					container.addChild(new Spacer(1));
+					container.addChild(new Markdown(markdown, 0, 0, getMarkdownTheme()));
+				} else {
+					const label = context.argsComplete ? "(empty Markdown)" : "Receiving Markdown…";
+					container.addChild(new Text(theme.fg("dim", label), 0, 0));
+				}
+				return container;
+			}
+
+			let text = header;
+			if (action === "start" && args.path?.trim()) {
+				text += ` ${theme.fg("accent", path.basename(args.path.trim()))}`;
+				if (args.title?.trim()) text += `\n${theme.fg("muted", args.title.trim())}`;
+			}
+			return new Text(text, 0, 0);
+		},
+
+		renderResult(result, { isPartial }, theme, context) {
+			if (isPartial) return new Text(theme.fg("warning", "Writing Markdown…"), 0, 0);
+
+			const details = result.details as MdLogDetails | undefined;
+			const textBlock = result.content.find((block) => block.type === "text");
+			const message = textBlock?.type === "text" ? textBlock.text : "";
+
+			if (details?.error || context.isError) {
+				const container = new Container();
+				container.addChild(new Text(theme.fg("error", "✗ mdlog"), 0, 0));
+				const explanation = message.replace(/^mdlog error:\s*/, "").trim();
+				if (explanation) {
+					container.addChild(new Spacer(1));
+					container.addChild(new Markdown(explanation, 0, 0, getMarkdownTheme()));
+				}
+				return container;
+			}
+
+			const fileName = details?.path ? path.basename(details.path) : null;
+			switch (context.args.action) {
+				case "append":
+					return new Text(
+						theme.fg("success", "✓ Markdown saved") +
+							(fileName ? ` ${theme.fg("dim", fileName)}` : ""),
+						0,
+						0,
+					);
+				case "start":
+					return new Text(
+						details?.alreadyActive
+							? theme.fg("muted", `Already linked${fileName ? `: ${fileName}` : ""}`)
+							: theme.fg("success", `✓ Linked${fileName ? ` ${fileName}` : " session log"}`),
+						0,
+						0,
+					);
+				case "status":
+					return new Text(
+						fileName
+							? theme.fg("muted", `Active log: ${fileName}`)
+							: theme.fg("dim", "No active session log."),
+						0,
+						0,
+					);
+				case "stop":
+					return new Text(theme.fg("muted", message || "Stopped session logging."), 0, 0);
+				default:
+					return new Text(theme.fg("muted", message), 0, 0);
 			}
 		},
 	});
