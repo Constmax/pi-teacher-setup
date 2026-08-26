@@ -24,10 +24,12 @@ A one-to-one AI tutor setup for [pi](https://github.com/badlogic/pi-mono) (pi co
 ## Notes
 
 - Session notes are written to whatever `LOG_ROOT` is set to in `extensions/md-log.ts`. In the JuraExamenVault install that is `Mein Ordner/Sessions`; change the one constant to move them.
+- `mdlog append` writes Markdown byte for byte and rejects two shapes rather than saving them: a Mermaid fence without a diagram type on its first line, and a paragraph that strings three or more sentence-initial enumerators (`(1) … (2) … (3) …`) through running text — a list the model flattened on the way into the note. Statute citations like `§ 320 (1) BGB` do not trip it, and lists, tables, quotes, headings and code are never checked. The rule the guard enforces is written out in `skills/teach/SKILL.md` under "The chat is prose. The note is a document."
 - The booking verdict follows the vault's A56 partition over first attempts only (A59): any fail → again · >half shaky → hard · some shaky → good · all clean → easy, never easy below two questions. `quiz` records a third state (`shaky`) so weak-but-right answers are not conflated with fails.
 - Tests (no interactive pi session needed):
 
   ```bash
   node tests/lernstand-core.test.ts      # pure booking math
   node tests/lernstand-tool.test.mjs     # loads the extension through pi's jiti loader, books into a sandbox
+  node tests/md-log.test.mjs             # Markdown preservation, the two append guards, quiz-record layout
   ```

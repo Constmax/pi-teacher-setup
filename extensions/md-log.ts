@@ -127,6 +127,92 @@ function checkMermaid(text: string): { content: string; error?: string } {
 	return { content, error };
 }
 
+// Sentence-initial only. "§ 320 (1) BGB" and "§ 273 Abs. 3" must never trip
+// this: the enumerator has to open a sentence, not sit inside a citation.
+const INLINE_ENUMERATOR =
+	/(?:^|[.!?;:]["'»)\]]?\s)(\(\d{1,2}\)|\d{1,2}\)|erstens|zweitens|drittens|viertens|fünftens)(?=[\s,])/giu;
+
+// A block that carries any of these is already structured — leave it alone.
+const STRUCTURED_LINE = /^[ \t]*(#{1,6}\s|[-*+]\s|\d{1,2}[.)]\s|>|\||\[\^|:{3})/;
+
+const ENUMERATION_EXAMPLE = [
+	"Eine vollständige Subsumtion verbindet Befund und Rechtsfolge:",
+	"",
+	"1. Der Kläger verlangt eine bestimmte Leistung.",
+	"2. Der Beklagte kann gerade diese Leistung sofort zurückverlangen.",
+	"3. Die Zwischenleistung hätte keinen dauerhaften rechtlichen Nutzen.",
+].join("\n");
+
+/**
+ * Inline enumerators — "(1) … (2) … (3) …", "1) … 2) …", "erstens … zweitens …"
+ * — running through one paragraph are a list the model flattened on its way
+ * into the note. Measured on a real session: eleven appends, not one of them
+ * carrying a list or a table, while the chat copy of the same material used
+ * clean numbered lists throughout.
+ *
+ * Reject rather than accept-with-a-warning. A warning arrives after the write,
+ * and by then the blob is in the note; the Mermaid guard next door shows that
+ * the model fixes and resends when the tool simply says no.
+ *
+ * Scope is deliberately narrow — three distinct enumerators, sentence-initial,
+ * inside a paragraph that carries no list, table, quote, heading or code. A
+ * paragraph is the only place where this pattern is unambiguously a lost list.
+ */
+function checkEnumeration(text: string): string | undefined {
+	for (const block of paragraphBlocks(text)) {
+		const tokens = new Set<string>();
+		for (const [, token] of block.matchAll(INLINE_ENUMERATOR)) {
+			tokens.add(token.toLowerCase());
+		}
+		if (tokens.size < 3) continue;
+
+		const preview = block.replace(/\s+/g, " ").slice(0, 120);
+		return (
+			`A paragraph strings ${tokens.size} enumerators through running text — ` +
+			`"${preview}…". That is a list flattened into prose, and it reads as one grey block in Obsidian. ` +
+			`Send the same points as real Markdown:\n\n${ENUMERATION_EXAMPLE}\n\n` +
+			"Keep the sentence that motivates them as a paragraph; only the enumerated points become the list."
+		);
+	}
+	return undefined;
+}
+
+/**
+ * Split into blank-line-separated blocks, dropping fenced code, indented code,
+ * and every block that already carries structure. What remains is prose.
+ */
+function paragraphBlocks(text: string): string[] {
+	const blocks: string[] = [];
+	let current: string[] = [];
+	let fence: string | null = null;
+
+	const flush = (): void => {
+		if (current.length === 0) return;
+		const block = current;
+		current = [];
+		if (block.some((line) => STRUCTURED_LINE.test(line) || /^[ \t]{4,}\S/.test(line))) return;
+		blocks.push(block.join("\n"));
+	};
+
+	for (const line of text.split("\n")) {
+		const fenceMatch = /^[ \t]*(```+|~~~+)/.exec(line);
+		if (fenceMatch) {
+			if (fence === null) {
+				flush();
+				fence = fenceMatch[1][0];
+			} else if (fenceMatch[1][0] === fence) {
+				fence = null;
+			}
+			continue;
+		}
+		if (fence !== null) continue;
+		if (line.trim() === "") flush();
+		else current.push(line);
+	}
+	flush();
+	return blocks;
+}
+
 /**
  * Normalize transport-level line endings and remove only surrounding blank
  * lines. Do not use String.trim(): leading indentation and trailing spaces on
@@ -209,6 +295,17 @@ function restoreTarget(ctx: ExtensionContext): void {
 }
 
 /**
+ * Label and value share a line only while the value is one line. A multi-line
+ * value — a numbered correction, a quoted schema — has to open its own block:
+ * glued behind the label its first line becomes a paragraph and every line
+ * after it is swallowed as lazy continuation, so the list stops rendering.
+ */
+function labelled(label: string, value: string): string {
+	const text = value.trim();
+	return text.includes("\n") ? `**${label}**\n\n${text}` : `**${label}** ${text}`;
+}
+
+/**
  * The note record: question, his answer, verdict, correction — once each, in
  * that order. Built from `details` rather than the visible result, because the
  * visible result is deliberately terse and the note is not.
@@ -217,7 +314,7 @@ function renderQuizRecord(details: QuizDetails | undefined): string | null {
 	if (!details?.question?.trim() || !details.learnerAnswer?.trim()) return null;
 
 	const verdict = details.passed ? (details.shaky ? "PASS — shaky" : "PASS") : "REVIEW";
-	const parts = [`\n**Q:** ${details.question.trim()}`];
+	const parts = [`\n${labelled("Q:", details.question)}`];
 	parts.push(`> ${details.learnerAnswer.trim().replace(/\n/g, "\n> ")}`);
 
 	let line = `**${verdict}**`;
@@ -225,7 +322,7 @@ function renderQuizRecord(details: QuizDetails | undefined): string | null {
 	parts.push(line);
 
 	if (!details.passed) {
-		if (details.correctAnswer?.trim()) parts.push(`Correct: ${details.correctAnswer.trim()}`);
+		if (details.correctAnswer?.trim()) parts.push(labelled("Correct:", details.correctAnswer));
 		if (details.explanation?.trim()) parts.push(details.explanation.trim());
 	}
 
@@ -253,9 +350,10 @@ export default function (pi: ExtensionAPI) {
 		name: "mdlog",
 		label: "Session Log",
 		description:
-			"Manage the Markdown transcript for a learning session. start(path, title) creates or appends safely — pass a file name only; every note is created in the `Mein Ordner/Sessions` folder and any directory you pass is ignored, and `title` becomes the note heading. status() reports the active note, stop() unlinks it, and append(content) preserves structured Markdown in the note and renders the same formatting in pi. Chat prose is not logged — append what should persist. Mermaid blocks are validated: the first line inside the fence must declare a diagram type (`flowchart TD`).",
+			"Manage the Markdown transcript for a learning session. start(path, title) creates or appends safely — pass a file name only; every note is created in the `Mein Ordner/Sessions` folder and any directory you pass is ignored, and `title` becomes the note heading. status() reports the active note, stop() unlinks it, and append(content) preserves structured Markdown in the note and renders the same formatting in pi. Chat prose is not logged — append what should persist. Two things are validated and rejected rather than silently written: a Mermaid block whose first line does not declare a diagram type (`flowchart TD`), and a paragraph that flattens a list into inline `(1) … (2) … (3) …` enumerators.",
 		promptGuidelines: [
-			"When using mdlog append, preserve the source structure as Markdown: keep headings, blank lines, lists, tables, blockquotes, links, math, and fenced code instead of flattening them into a prose blob.",
+			"When using mdlog append, preserve the source structure as Markdown: keep headings, blank lines, lists, tables, blockquotes, links, math, and fenced code instead of flattening them into a prose blob. Enumerable content — prerequisites, steps, the points of an argument — goes in as a real list; reasoning stays prose.",
+			"mdlog append rejects a paragraph that strings three or more enumerators through running text: write `1. …` on its own line, never `(1) … (2) … (3) …` inside a sentence. If you said it in chat as a list, it goes into the note as that same list.",
 		],
 		parameters: MdLogParams,
 
@@ -325,6 +423,13 @@ export default function (pi: ExtensionAPI) {
 				// exactly the bug this guard exists for, and the model needs to see it.
 				const { content, error } = checkMermaid(markdown);
 				if (error) throw new Error(`${error}\n\nNothing was written. Fix the block and retry.`);
+
+				// Same contract for a list flattened into prose: the note is a written
+				// document, and a paragraph of "(1) … (2) … (3) …" is the one shape that
+				// says the structure was dropped on the way in.
+				const flattened = checkEnumeration(content);
+				if (flattened)
+					throw new Error(`${flattened}\n\nNothing was written. Reformat and retry.`);
 
 				// Leading blank line so an appended heading never collides with the
 				// line above it; quiz records separate themselves the same way. The

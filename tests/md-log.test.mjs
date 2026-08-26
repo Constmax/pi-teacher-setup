@@ -191,5 +191,106 @@ await check("blank Markdown is rejected", async () => {
 	assert.match(result.content[0].text, /non-empty Markdown/);
 });
 
+// Verbatim from the session that motivated the guard
+// (~/.pi/agent/sessions/…/2026-08-26T12-25-12…jsonl): the model sent this
+// already flattened, and the extension wrote it faithfully.
+const FLATTENED = [
+	"### Dolo-agit-Subsumtion in vier Sätzen",
+	"",
+	"Eine vollständige Subsumtion verbindet Befund und Rechtsfolge: (1) Der Kläger verlangt eine bestimmte Leistung. (2) Der Beklagte kann gerade diese Leistung aufgrund eines fälligen und durchsetzbaren Gegenanspruchs sofort zurückverlangen. (3) Die Zwischenleistung hätte deshalb keinen dauerhaften rechtlichen Nutzen. (4) Die Anspruchsausübung ist nach § 242 BGB unzulässig; die Klage ist im Umfang der Übereinstimmung unbegründet.",
+].join("\n");
+
+await check("a list flattened into one paragraph is rejected without changing the note", async () => {
+	const before = fs.readFileSync(notePath, "utf8");
+	const result = await execute({ action: "append", content: FLATTENED });
+	assert.equal(result.details.error, true);
+	assert.match(result.content[0].text, /4 enumerators/);
+	assert.match(result.content[0].text, /1\. Der Kläger verlangt/);
+	assert.equal(fs.readFileSync(notePath, "utf8"), before);
+});
+
+await check("the same points as a real list are accepted", async () => {
+	const result = await execute({
+		action: "append",
+		content: [
+			"### Dolo-agit-Subsumtion in vier Sätzen",
+			"",
+			"Eine vollständige Subsumtion verbindet Befund und Rechtsfolge:",
+			"",
+			"1. Der Kläger verlangt eine bestimmte Leistung.",
+			"2. Der Beklagte kann **gerade diese** Leistung sofort zurückverlangen.",
+			"3. Die Zwischenleistung hätte keinen dauerhaften rechtlichen Nutzen.",
+			"4. Die Anspruchsausübung ist nach § 242 BGB unzulässig.",
+		].join("\n"),
+	});
+	assert.equal(result.details.error, undefined);
+	assert.match(fs.readFileSync(notePath, "utf8"), /^1\. Der Kläger verlangt eine bestimmte Leistung\.$/m);
+});
+
+await check("statute paragraph citations do not trip the guard", async () => {
+	const result = await execute({
+		action: "append",
+		content:
+			"§ 320 (1) BGB gewährt die Einrede, § 320 (2) BGB begrenzt sie bei Teilleistung und § 320 (3) BGB " +
+			"schließt sie aus. Auch § 273 (1) BGB und § 273 (3) BGB gehören in diese Reihe.",
+	});
+	assert.equal(result.details.error, undefined);
+});
+
+await check("an enumerator inside a fenced block or a real list is left alone", async () => {
+	const result = await execute({
+		action: "append",
+		content: [
+			"```text",
+			"(1) erster Punkt. (2) zweiter Punkt. (3) dritter Punkt.",
+			"```",
+			"",
+			"- (1) erster Punkt. (2) zweiter Punkt. (3) dritter Punkt.",
+		].join("\n"),
+	});
+	assert.equal(result.details.error, undefined);
+});
+
+const quizHandler = handlers.message_end?.[0];
+assert.ok(quizHandler, "no message_end handler registered");
+
+async function recordQuiz(details) {
+	const before = fs.readFileSync(notePath, "utf8");
+	await quizHandler({ message: { role: "toolResult", toolName: "quiz", details } }, ctx);
+	return fs.readFileSync(notePath, "utf8").slice(before.length);
+}
+
+await check("a multi-line correction opens its own block instead of trailing the label", async () => {
+	const record = await recordQuiz({
+		passed: false,
+		question: "Wie subsumierst du den dolo-agit-Einwand?",
+		learnerAnswer: "Beide Ansprüche beträfen denselben Gegenstand.",
+		correctAnswer: ["Drei Schritte:", "", "1. Kongruenz der Ansprüche.", "2. Sofortige Durchsetzbarkeit."].join("\n"),
+		concept: "dolo-agit-subsumtion",
+	});
+	assert.match(record, /\*\*Correct:\*\*\n\nDrei Schritte:/);
+	assert.match(record, /^1\. Kongruenz der Ansprüche\.$/m);
+});
+
+await check("a one-line correction still shares the label's line", async () => {
+	const record = await recordQuiz({
+		passed: false,
+		question: "Welche Norm greift?",
+		learnerAnswer: "§ 273 BGB.",
+		correctAnswer: "§ 320 Abs. 1 BGB.",
+	});
+	assert.match(record, /\*\*Correct:\*\* § 320 Abs\. 1 BGB\./);
+});
+
+await check("a multi-line question keeps its list under the Q label", async () => {
+	const record = await recordQuiz({
+		passed: true,
+		question: ["Eine vollständige Subsumtion verbindet vier Punkte:", "", "1. Welche Leistung verlangt der Kläger?", "2. Kann der Beklagte sie zurückverlangen?"].join("\n"),
+		learnerAnswer: "A verlangt Übereignung, B kann sofort Rückübereignung verlangen.",
+	});
+	assert.match(record, /\*\*Q:\*\*\n\nEine vollständige Subsumtion verbindet vier Punkte:/);
+	assert.match(record, /^1\. Welche Leistung verlangt der Kläger\?$/m);
+});
+
 fs.rmSync(sandbox, { recursive: true, force: true });
 console.log(`\n${checks} checks passed.`);
