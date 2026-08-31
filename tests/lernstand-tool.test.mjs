@@ -32,10 +32,13 @@ const PI_RESOLVED = fs.existsSync(PI_PACKAGE)
 const requireFromPi = (await import("node:module")).createRequire(
 	path.join(PI_RESOLVED, "package.json"),
 );
-// pi-ai ist ESM-only („exports“ ohne require-Zweig) — Entry aus package.json lesen.
-const piAiEntry = path.join(PI_RESOLVED, "node_modules/@earendil-works/pi-ai", JSON.parse(
-	fs.readFileSync(path.join(PI_RESOLVED, "node_modules/@earendil-works/pi-ai/package.json"), "utf8"),
-).main ?? "dist/index.js");
+// pi-ai und pi-tui sind ESM-only („exports“ ohne require-Zweig) — den Einstieg
+// aus der jeweiligen package.json lesen, genau wie tests/md-log.test.mjs.
+function packageMain(packageName) {
+	const root = path.join(PI_RESOLVED, "node_modules", packageName);
+	const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+	return path.join(root, manifest.main ?? "dist/index.js");
+}
 const jitiModule = await import(
 	pathToFileURL(path.join(PI_RESOLVED, "node_modules/jiti/lib/jiti.mjs")).href
 );
@@ -43,8 +46,11 @@ const jiti = jitiModule.createJiti(import.meta.url, {
 	moduleCache: false,
 	alias: {
 		typebox: requireFromPi.resolve("typebox"),
-		"@earendil-works/pi-ai": piAiEntry,
-		"@earendil-works/pi-coding-agent": path.join(PI_RESOLVED, "index.js"),
+		"@earendil-works/pi-ai": packageMain("@earendil-works/pi-ai"),
+		"@earendil-works/pi-tui": packageMain("@earendil-works/pi-tui"),
+		// Der Einstieg liegt unter dist/; ein index.js in der Paketwurzel gibt es nicht.
+		// lernstand/index.ts importiert das Paket nur als Typ, md-log.ts als Wert.
+		"@earendil-works/pi-coding-agent": path.join(PI_RESOLVED, "dist/index.js"),
 	},
 });
 
@@ -57,14 +63,22 @@ async function check(name, fn) {
 
 // --- sandbox vault -----------------------------------------------------------
 
+// Der Planungspfad steht hier absichtlich noch einmal statt aus der Extension
+// importiert zu werden: Die Sandbox muss den echten Vault-Pfad spiegeln (und
+// den, den lernstand.py fest vorgibt). Ein Import der Extension-Konstante würde
+// genau den veralteten Präfix verdecken, den dieser Test entdecken soll.
+const PLANUNG = "Mein Ordner/daily/_planung";
+const DAILY_NOTES = "Mein Ordner/daily/Daily Notes";
+
 const SANDBOX = fs.mkdtempSync("/tmp/pi-lernstand-e2e-");
-fs.mkdirSync(path.join(SANDBOX, "daily/_planung"), { recursive: true });
-fs.copyFileSync(path.join(VAULT, "daily/_planung/themen-katalog.md"), path.join(SANDBOX, "daily/_planung/themen-katalog.md"));
+fs.mkdirSync(path.join(SANDBOX, PLANUNG), { recursive: true });
+fs.mkdirSync(path.join(SANDBOX, DAILY_NOTES), { recursive: true });
+fs.copyFileSync(path.join(VAULT, PLANUNG, "themen-katalog.md"), path.join(SANDBOX, PLANUNG, "themen-katalog.md"));
 fs.copyFileSync(path.join(VAULT, "lernstand.py"), path.join(SANDBOX, "lernstand.py"));
 
 function resetLedger() {
 	fs.writeFileSync(
-		path.join(SANDBOX, "daily/_planung/beruehrungen.tsv"),
+		path.join(SANDBOX, PLANUNG, "beruehrungen.tsv"),
 		"id\tdatum\tthema_id\tmethode\tergebnis\tquelle\tslot_id\tunsicher\tfehlerkategorie\n",
 	);
 }
@@ -72,7 +86,7 @@ resetLedger();
 
 function ledgerRows() {
 	return fs
-		.readFileSync(path.join(SANDBOX, "daily/_planung/beruehrungen.tsv"), "utf8")
+		.readFileSync(path.join(SANDBOX, PLANUNG, "beruehrungen.tsv"), "utf8")
 		.split("\n")
 		.filter((line) => line && !line.startsWith("id\t"));
 }
@@ -204,7 +218,31 @@ await check("Guard: falsches Slot-Format wird abgelehnt (A55 statt raten)", asyn
 	assert.match(result.text, /ungültiges Format|weglassen \(A55\)/i);
 });
 
+await check("Slot-Auflösung: markertragende Tagesplan-Zeile wird angeboten und dauerhaft gebunden", async () => {
+	const date = new Date().toLocaleDateString("sv-SE");
+	fs.writeFileSync(
+		path.join(SANDBOX, DAILY_NOTES, `${date}.md`),
+		`# ${date}\n\n## Tagesplan\n- [ ] ÖffR ` + "`W35-R02`" + ` Strafrechtliches Thema 📅 ${date}\n\n## Fragen\n-\n`,
+	);
+	const candidates = await runTool({ action: "slots" });
+	assert.equal(candidates.details.candidates.length, 1);
+	assert.equal(candidates.details.candidates[0].slotId, "W35-R02");
+	const absent = await runTool({ action: "slot_binden", thema_id: "str-at-06", slot_id: "W35-99" });
+	assert.equal(absent.isError, true);
+	assert.match(absent.text, /nicht gefunden|A55/i);
+
+	const bound = await runTool({ action: "slot_binden", thema_id: "str-at-06", slot_id: "W35-R02" });
+	assert.equal(bound.details.bound, true);
+	assert.equal(bound.details.slot_id, "W35-R02");
+
+	resetLedger();
+	const booked = await runTool({ action: "buchen", thema_id: "str-at-06", fehlerkategorie: "wissen" });
+	assert.equal(booked.details.booked, true, booked.text);
+	assert.equal(ledgerRows()[0].split("\t")[6], "W35-R02");
+});
+
 await check("Gültiger Slot-Marker landet in der Zeile", async () => {
+	resetLedger();
 	await feedQuiz({ passed: true, question: "Slot-Frage?", concept: "Slot-Konzept" });
 	await feedQuiz({ passed: true, question: "Slot-Frage zwei?", concept: "Slot-Konzept Zwei" });
 	const result = await runTool({ action: "buchen", thema_id: "str-at-06", slot_id: "W35-R02", fehlerkategorie: "zeit" });
@@ -216,7 +254,7 @@ await check("Gültiger Slot-Marker landet in der Zeile", async () => {
 await check("Reload-Weg: Protokoll baut sich aus Session-Tree-Einträgen wieder auf", async () => {
 	const branch = persistedEntries.map((entry) => ({
 		type: "custom",
-		customType: "ai-tutor-lernstand-quiz",
+		customType: entry.type,
 		data: entry.data,
 	}));
 	// Frische Extension-Instanz simulieren: Handler leeren und einmal neu
@@ -230,6 +268,10 @@ await check("Reload-Weg: Protokoll baut sich aus Session-Tree-Einträgen wieder 
 	const result = await runTool({ action: "protokoll" });
 	assert.match(result.text, /\d+ Erstversuch/);
 	assert.doesNotMatch(result.text, /0 Erstversuch/);
+	resetLedger();
+	const rebound = await runTool({ action: "buchen", thema_id: "str-at-06", fehlerkategorie: "wissen" });
+	assert.equal(rebound.details.booked, true, rebound.text);
+	assert.equal(ledgerRows()[0].split("\t")[6], "W35-R02", "Slot-Bindung überlebt Session-Reload");
 	for (const key of Object.keys(handlers)) delete handlers[key];
 	Object.assign(handlers, gesichert);
 });

@@ -11,6 +11,7 @@ import {
 	firstAttempts,
 	normalizeIdentity,
 	parseCatalogIds,
+	parseSlotCandidates,
 	recordIdentity,
 	SLOT_ID_REGEX,
 	type QuizRecord,
@@ -33,9 +34,18 @@ import {
  */
 
 const STATE_TYPE = "ai-tutor-lernstand-quiz";
+const SESSION_STATE_TYPE = "ai-tutor-lernstand-session";
 
-const CATALOG_RELATIVE = "daily/_planung/themen-katalog.md";
-const BUCHUNGSREGELN_RELATIVE = "daily/_planung/buchungsregeln.md";
+// Alle Planungsdateien, die dieses Werkzeug liest oder benennt, liegen hier
+// relativ zum Vault. Bei einem Umzug des Ordners nur diese eine Zeile ändern.
+// Zuvor stand hier `daily/_planung/...`; nach dem Umzug unter „Mein Ordner/“
+// brach der veraltete Präfix Katalogzugriff und damit jede Buchung still.
+const PLANUNG_ROOT = "Mein Ordner/daily/_planung";
+
+const CATALOG_RELATIVE = `${PLANUNG_ROOT}/themen-katalog.md`;
+const BUCHUNGSREGELN_RELATIVE = `${PLANUNG_ROOT}/buchungsregeln.md`;
+const LEDGER_RELATIVE = `${PLANUNG_ROOT}/beruehrungen.tsv`;
+const DAILY_NOTES_RELATIVE = "Mein Ordner/daily/Daily Notes";
 
 interface StoredQuizRecord {
 	passed: boolean;
@@ -44,20 +54,68 @@ interface StoredQuizRecord {
 	concept?: string;
 }
 
-/** Session start ≈ extension load; stamps the A50 source key. */
-const sessionStart = new Date();
+interface SessionState {
+	startedAt: string;
+	slotByThema: Record<string, string>;
+}
+
+/** Sitzungsursprung; aus dem Session-Tree wiederhergestellt, damit A50 stabil bleibt. */
+let sessionStart = new Date();
+let sessionState: SessionState = { startedAt: sessionStart.toISOString(), slotByThema: {} };
 
 let quizProtocol: StoredQuizRecord[] = [];
 
-function restoreProtocol(ctx: ExtensionContext): void {
+function restoreSession(ctx: ExtensionContext): void {
 	quizProtocol = [];
+	let restoredState: SessionState | undefined;
 	for (const entry of ctx.sessionManager.getBranch()) {
-		if (entry.type !== "custom" || entry.customType !== STATE_TYPE) continue;
-		const data = entry.data as StoredQuizRecord | undefined;
-		if (data && typeof data.passed === "boolean") {
-			quizProtocol.push(data);
+		if (entry.type !== "custom") continue;
+		if (entry.customType === STATE_TYPE) {
+			const data = entry.data as StoredQuizRecord | undefined;
+			if (data && typeof data.passed === "boolean") quizProtocol.push(data);
+			continue;
+		}
+		if (entry.customType === SESSION_STATE_TYPE) {
+			const data = entry.data as Partial<SessionState> | undefined;
+			if (typeof data?.startedAt !== "string") continue;
+			const slots = data.slotByThema;
+			restoredState = {
+				startedAt: data.startedAt,
+				slotByThema: slots && typeof slots === "object" ? { ...slots } : {},
+			};
 		}
 	}
+	if (restoredState) {
+		sessionState = restoredState;
+		const restored = new Date(restoredState.startedAt);
+		if (!Number.isNaN(restored.getTime())) sessionStart = restored;
+		return;
+	}
+
+	sessionStart = new Date();
+	sessionState = { startedAt: sessionStart.toISOString(), slotByThema: {} };
+}
+
+function persistSessionState(pi: ExtensionAPI): void {
+	try {
+		pi.appendEntry<SessionState>(SESSION_STATE_TYPE, {
+			startedAt: sessionState.startedAt,
+			slotByThema: { ...sessionState.slotByThema },
+		});
+	} catch {
+		// Persistenz ist best effort; der Speicherzustand gilt für diesen Lauf weiter.
+	}
+}
+
+function sessionDate(): string {
+	return sessionStart.toLocaleDateString("sv-SE");
+}
+
+function loadDailyNote(cwd: string): { date: string; candidates: ReturnType<typeof parseSlotCandidates> } {
+	const date = sessionDate();
+	const notePath = path.join(cwd, DAILY_NOTES_RELATIVE, `${date}.md`);
+	if (!fs.existsSync(notePath)) return { date, candidates: [] };
+	return { date, candidates: parseSlotCandidates(fs.readFileSync(notePath, "utf8")) };
 }
 
 function scopedAttempts(records: StoredQuizRecord[], concepts?: string[]): QuizRecord[] {
@@ -118,12 +176,21 @@ function runLernstandAdd(cwd: string, args: string[]): { ok: boolean; output: st
 }
 
 const LernstandParams = Type.Object({
-	action: Type.Union([Type.Literal("protokoll"), Type.Literal("verdict"), Type.Literal("buchen")], {
-		description:
-			"protokoll: show counted first attempts and excluded retries. verdict: dry run — derive the result without writing. buchen: derive AND book via lernstand.py.",
-	}),
+	action: Type.Union(
+		[
+			Type.Literal("protokoll"),
+			Type.Literal("slots"),
+			Type.Literal("slot_binden"),
+			Type.Literal("verdict"),
+			Type.Literal("buchen"),
+		],
+		{
+			description:
+				"protokoll: show counted first attempts and excluded retries. slots: list today's marked Tagesplan lines for explicit matching. slot_binden: persist the chosen marker for a catalog theme. verdict: dry run — derive the result without writing. buchen: derive AND book via lernstand.py.",
+		},
+	),
 	thema_id: Type.Optional(
-		Type.String({ description: "Canonical theme ID from daily/_planung/themen-katalog.md. Required for verdict/buchen." }),
+		Type.String({ description: `Canonical theme ID from ${CATALOG_RELATIVE}. Required for verdict/buchen.` }),
 	),
 	concepts: Type.Optional(
 		Type.Array(Type.String(), {
@@ -146,8 +213,11 @@ const LernstandParams = Type.Object({
 });
 
 export default function (pi: ExtensionAPI) {
-	pi.on("session_start", async (_event, ctx) => restoreProtocol(ctx));
-	pi.on("session_tree", async (_event, ctx) => restoreProtocol(ctx));
+	pi.on("session_start", async (_event, ctx) => {
+		restoreSession(ctx);
+		persistSessionState(pi);
+	});
+	pi.on("session_tree", async (_event, ctx) => restoreSession(ctx));
 
 	// Same hook md-log uses: capture every quiz record mechanically, then persist
 	// it so /reload can rebuild the protocol from the session tree.
@@ -175,13 +245,13 @@ export default function (pi: ExtensionAPI) {
 		name: "lernstand",
 		label: "Lernstand Booking",
 		description: [
-			"Book the session's outcome into the vault's learning ledger (daily/_planung/beruehrungen.tsv) — one row per touched catalog theme, method lehrer-einheit.",
+			`Book the session's outcome into the vault's learning ledger (${LEDGER_RELATIVE}) — one row per touched catalog theme, method lehrer-einheit.`,
 			"",
 			"The verdict is deterministic: first attempts of this session's quiz records are scored with the A56 partition (any fail -> again; >half shaky -> hard; some shaky -> good; all clean -> easy, but never easy with fewer than 2 questions — A59). You do not choose the verdict and must not override it.",
 			"",
-			"Workflow at session end, per touched theme: check 'verdict' if the derivation matters to you, then 'buchen' once. thema_id must exist in daily/_planung/themen-katalog.md — an unknown theme (free topic) is refused without writing. fehlerkategorie is mandatory whenever the verdict comes out 'again'. slot_id only from a matching daily-note marker, else omitted.",
+			`Workflow at session end, per touched theme: check 'verdict' if the derivation matters to you, then 'buchen' once. thema_id must exist in ${CATALOG_RELATIVE} — an unknown theme (free topic) is refused without writing. fehlerkategorie is mandatory whenever the verdict comes out 'again'. slot_id only from a matching daily-note marker, else omitted.`,
 			"",
-			"Rules: daily/_planung/buchungsregeln.md. An aborted session books nothing — call this only after the close.",
+			`Rules: ${BUCHUNGSREGELN_RELATIVE}. An aborted session books nothing — call this only after the close.`,
 		].join("\n"),
 		parameters: LernstandParams,
 
@@ -203,12 +273,57 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 
-				if (!params.thema_id?.trim()) throw new Error("thema_id ist erforderlich (Katalog-ID aus daily/_planung/themen-katalog.md).");
+				if (params.action === "slots") {
+					const daily = loadDailyNote(ctx.cwd);
+					const lines = daily.candidates.map((candidate) => `  \`${candidate.slotId}\` ${candidate.line}`);
+					return {
+						content: [
+							{
+								type: "text",
+								text:
+									`Tagesplan-Marker für ${daily.date} (Sitzungsbeginn): ${lines.length}\n` +
+									(lines.length ? lines.join("\n") : "Keine gültigen Slot-Marker gefunden. Nicht raten (A55)."),
+							},
+						],
+						details: { date: daily.date, candidates: daily.candidates },
+					};
+				}
+
+				if (!params.thema_id?.trim()) throw new Error(`thema_id ist erforderlich (Katalog-ID aus ${CATALOG_RELATIVE}).`);
 				const themaId = params.thema_id.trim();
 				if (params.slot_id && !SLOT_ID_REGEX.test(params.slot_id.trim())) {
 					throw new Error(
 						`slot_id "${params.slot_id}" hat ein ungültiges Format (erwartet: \`Www-(R|N)NN\`, z. B. W35-01 oder W35-R02). Keine passende Zeile in der Daily Note ⇒ Feld weglassen (A55) — nie raten.`,
 					);
+				}
+				if (params.slot_id?.trim()) {
+					const daily = loadDailyNote(ctx.cwd);
+					if (!daily.candidates.some((candidate) => candidate.slotId === params.slot_id?.trim())) {
+						throw new Error(
+							`slot_id "${params.slot_id}" wurde in der Tagesplan-Sektion der Daily Note für ${daily.date} nicht gefunden. Feld weglassen (A55) — nie raten.`,
+						);
+					}
+				}
+				if (params.action === "slot_binden") {
+					const ids = loadCatalogIds(ctx.cwd);
+					if (!ids.has(themaId)) {
+						return {
+							content: [{ type: "text", text: `Freies Thema: "${themaId}" fehlt im Themen-Katalog (${CATALOG_RELATIVE}). Keine Slot-Bindung gespeichert.` }],
+							details: { bound: false, reason: "freies-thema", thema_id: themaId },
+							isError: true,
+						};
+					}
+					if (!params.slot_id?.trim()) {
+						delete sessionState.slotByThema[themaId];
+					} else {
+						sessionState.slotByThema[themaId] = params.slot_id.trim();
+					}
+					persistSessionState(pi);
+					const slotId = sessionState.slotByThema[themaId] ?? "";
+					return {
+						content: [{ type: "text", text: slotId ? `Slot ${slotId} für ${themaId} vorgemerkt.` : `Keine Slot-Bindung für ${themaId} vorgemerkt (A55).` }],
+						details: { bound: Boolean(slotId), thema_id: themaId, slot_id: slotId, date: sessionDate() },
+					};
 				}
 
 				const attempts = scopedAttempts(firstAttempts(quizProtocol), params.concepts);
@@ -251,6 +366,7 @@ export default function (pi: ExtensionAPI) {
 					);
 				}
 
+				const slotId = params.slot_id?.trim() || sessionState.slotByThema[themaId];
 				const quelle = buildSource(sessionStart, themaId);
 				const derivation =
 					`Verdikt (deterministisch, A56/A59): ${ergebnis} — ${countsSummary(counts)} · ${katalogHinweis}`;
@@ -260,7 +376,7 @@ export default function (pi: ExtensionAPI) {
 						themaId,
 						ergebnis: ergebnis,
 						quelle,
-						slotId: params.slot_id?.trim(),
+						slotId,
 						fehlerkategorie: params.fehlerkategorie,
 					});
 					return {
@@ -273,7 +389,7 @@ export default function (pi: ExtensionAPI) {
 					themaId,
 					ergebnis: ergebnis,
 					quelle,
-					slotId: params.slot_id?.trim(),
+					slotId,
 					fehlerkategorie: params.fehlerkategorie,
 				});
 				const run = runLernstandAdd(ctx.cwd, args);

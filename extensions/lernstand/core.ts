@@ -35,8 +35,45 @@ export type Ergebnis = "easy" | "good" | "hard" | "again";
 
 export const FEHLERKATEGORIEN = ["wissen", "verstaendnis", "subsumtion", "aufbau", "zeit"] as const;
 
-/** Canonical Tagesplan marker (daily/_planung/buchungsregeln.md, A63). */
+/** Kanonischer Tagesplan-Marker (Mein Ordner/daily/_planung/buchungsregeln.md, A63). */
 export const SLOT_ID_REGEX = /^W\d{2}-(R|N)?\d{2}$/;
+
+export interface SlotCandidate {
+	slotId: string;
+	line: string;
+}
+
+/**
+ * Extrahiert kanonische Inline-Slot-Marker ausschließlich aus dem Tagesplan.
+ *
+ * Der Marker muss vor dem `📅`-Datum der Aufgabenzeile stehen. Diese Funktion
+ * entscheidet bewusst nicht, welche Zeile zu einem Thema gehört; das bleibt
+ * eine ausdrückliche Modellentscheidung, damit A55 keine Vermutung bindet.
+ */
+export function parseSlotCandidates(markdown: string): SlotCandidate[] {
+	const heading = /^## Tagesplan\s*$/m.exec(markdown);
+	if (!heading) return [];
+
+	const sectionStart = heading.index + heading[0].length;
+	const nextSection = /^##\s+/m.exec(markdown.slice(sectionStart));
+	const section = markdown.slice(sectionStart, nextSection ? sectionStart + nextSection.index : undefined);
+	const candidates: SlotCandidate[] = [];
+	const marker = /`(W\d{2}-(?:R|N)?\d{2})`/g;
+
+	for (const rawLine of section.split("\n")) {
+		const line = rawLine.trim();
+		if (!/^- \[[ xX]\]\s+/.test(line)) continue;
+		const dateIndex = line.indexOf("📅");
+		if (dateIndex === -1) continue;
+		marker.lastIndex = 0;
+		let match: RegExpExecArray | null;
+		while ((match = marker.exec(line)) !== null) {
+			if (dateIndex !== -1 && match.index > dateIndex) continue;
+			candidates.push({ slotId: match[1], line });
+		}
+	}
+	return candidates;
+}
 
 /** Collapse case and whitespace so concept tags match across phrasings. */
 export function normalizeIdentity(text: string): string {

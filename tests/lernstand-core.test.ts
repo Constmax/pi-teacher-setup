@@ -14,6 +14,7 @@ import {
 	countAttempts,
 	firstAttempts,
 	parseCatalogIds,
+	parseSlotCandidates,
 	recordIdentity,
 	SLOT_ID_REGEX,
 } from "../extensions/lernstand/core.ts";
@@ -130,6 +131,21 @@ check("Slot-Marker: ungültige Formen werden abgelehnt", () => {
 	for (const id of ["w35-01", "W135-01", "W35-X01", "W35-1", "TP-zr-S2-planer-x-01", ""]) {
 		assert.doesNotMatch(id, SLOT_ID_REGEX);
 	}
+});
+
+check("Slot-Marker: nur Tagesplan-Marker vor dem Aufgabendatum werden extrahiert", () => {
+	const note = `# 2026-08-31
+
+## Tagesplan
+- [ ] ÖffR ` + "`W35-03`" + ` Thema 📅 2026-08-31
+- [ ] Marker nach Datum 📅 2026-08-31 ` + "`W35-04`" + `
+Hinweis ohne Aufgabenzeile ` + "`W35-05`" + ` 📅 2026-08-31
+- [ ] Aufgabenzeile ohne Datum ` + "`W35-06`" + `
+
+## Fragen
+- ` + "`W35-99`" + ` außerhalb des Tagesplans
+`;
+	assert.deepEqual(parseSlotCandidates(note), [{ slotId: "W35-03", line: "- [ ] ÖffR `W35-03` Thema 📅 2026-08-31" }]);
 });
 
 // ---------------------------------------------------------------- Katalog
